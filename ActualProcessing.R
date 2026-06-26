@@ -5,7 +5,7 @@ library(rtracklayer)
 library(Rsamtools)
 library(qqman)
 library(data.table)
-library(ggbio)
+#library(ggbio)
 library(R.utils)
 library(ggplot2)
 library(tidyverse)
@@ -824,6 +824,242 @@ kruskal.test(combineddataNormalised$Patient ~ combineddataNormalised$normalised_
 #vcf_all$CHR <- "NC_001526.4"
 #write.csv(vcf_all, "allmutationsAllPatients.csv", row.names = FALSE)
 
+################FILTERED VARIANT ANALYSIS################
+## Remove (1) variants universal within a patient (clonal/germline)
+## Remove (2) variants universal across ALL samples (sequencing artefacts)
+## What remains: variants that show genuine intra-patient and inter-patient variation
+
+# --- Assign sample IDs to each row before combining ---
+# Add a sample label column to each data.table
+label_samples <- function(dt, sample_name) {
+  dt[, Sample := sample_name]
+  return(dt)
+}
+
+vcfH2_l <- label_samples(copy(vcfH2), "H2"); vcfH3_l <- label_samples(copy(vcfH3), "H3")
+vcfH4_l <- label_samples(copy(vcfH4), "H4"); vcfH5_l <- label_samples(copy(vcfH5), "H5")
+vcfH6_l <- label_samples(copy(vcfH6), "H6"); vcfH7_l <- label_samples(copy(vcfH7), "H7")
+
+vcfA2_l <- label_samples(copy(vcfA2), "A2"); vcfA3_l <- label_samples(copy(vcfA3), "A3")
+vcfA4_l <- label_samples(copy(vcfA4), "A4"); vcfA5_l <- label_samples(copy(vcfA5), "A5")
+vcfA6_l <- label_samples(copy(vcfA6), "A6"); vcfA7_l <- label_samples(copy(vcfA7), "A7")
+vcfA8_l <- label_samples(copy(vcfA8), "A8")
+
+vcfE2_l <- label_samples(copy(vcfE2), "E2"); vcfE3_l <- label_samples(copy(vcfE3), "E3")
+vcfE4_l <- label_samples(copy(vcfE4), "E4"); vcfE5_l <- label_samples(copy(vcfE5), "E5")
+vcfE6_l <- label_samples(copy(vcfE6), "E6"); vcfE7_l <- label_samples(copy(vcfE7), "E7")
+vcfE8_l <- label_samples(copy(vcfE8), "E8"); vcfE9_l <- label_samples(copy(vcfE9), "E9")
+
+vcfG2_l <- label_samples(copy(vcfG2), "G2"); vcfG3_l <- label_samples(copy(vcfG3), "G3")
+vcfG4_l <- label_samples(copy(vcfG4), "G4"); vcfG5_l <- label_samples(copy(vcfG5), "G5")
+vcfG6_l <- label_samples(copy(vcfG6), "G6"); vcfG7_l <- label_samples(copy(vcfG7), "G7")
+vcfG8_l <- label_samples(copy(vcfG8), "G8"); vcfG9_l <- label_samples(copy(vcfG9), "G9")
+vcfG10_l <- label_samples(copy(vcfG10), "G10")
+
+vcfF2_l <- label_samples(copy(vcfF2), "F2"); vcfF3_l <- label_samples(copy(vcfF3), "F3")
+vcfF4_l <- label_samples(copy(vcfF4), "F4"); vcfF5_l <- label_samples(copy(vcfF5), "F5")
+vcfF6_l <- label_samples(copy(vcfF6), "F6")
+
+# Combine all labelled samples into one table
+vcf_labelled <- rbindlist(list(
+  vcfH2_l, vcfH3_l, vcfH4_l, vcfH5_l, vcfH6_l, vcfH7_l,
+  vcfA2_l, vcfA3_l, vcfA4_l, vcfA5_l, vcfA6_l, vcfA7_l, vcfA8_l,
+  vcfE2_l, vcfE3_l, vcfE4_l, vcfE5_l, vcfE6_l, vcfE7_l, vcfE8_l, vcfE9_l,
+  vcfG2_l, vcfG3_l, vcfG4_l, vcfG5_l, vcfG6_l, vcfG7_l, vcfG8_l, vcfG9_l, vcfG10_l,
+  vcfF2_l, vcfF3_l, vcfF4_l, vcfF5_l, vcfF6_l
+), use.names = TRUE, fill = TRUE)
+
+vcf_labelled[, Patient := as.factor(Patient)]
+
+# How many unique samples exist per patient
+samples_per_patient <- vcf_labelled[, .(n_samples = uniqueN(Sample)), by = Patient]
+print(samples_per_patient)
+
+# --- FILTER 1: Remove variants universal within a patient ---
+# A variant (defined by POS + REF + ALT) is flagged if it appears in ALL
+# samples from that patient — these are likely clonal or germline variants.
+
+vcf_labelled[, variant_id := paste(POS, REF, ALT, sep = "_")]
+
+# For each patient, count how many samples each variant appears in
+within_patient_counts <- vcf_labelled[,
+                                      .(n_samples_with_variant = uniqueN(Sample)),
+                                      by = .(Patient, variant_id)
+]
+
+# Merge in the total samples per patient
+within_patient_counts <- merge(within_patient_counts, samples_per_patient, by = "Patient")
+
+# Flag variants present in ALL samples of that patient
+within_patient_counts[, universal_within_patient := (n_samples_with_variant == n_samples)]
+
+# Get the set of (Patient, variant_id) pairs to exclude
+universal_within <- within_patient_counts[universal_within_patient == TRUE,
+                                          .(Patient, variant_id)
+]
+
+cat("Variants removed as universal within at least one patient:", nrow(universal_within), "\n")
+
+# Remove these from the labelled table
+vcf_filtered1 <- vcf_labelled[
+  !within_patient_counts[universal_within_patient == TRUE][vcf_labelled,
+                                                           on = .(Patient, variant_id), nomatch = 0L
+  ],
+  on = .(Patient, variant_id)
+]
+
+# Cleaner approach using an anti-join
+vcf_filtered1 <- vcf_labelled[
+  !universal_within,
+  on = .(Patient, variant_id)
+]
+
+cat("Rows remaining after Filter 1:", nrow(vcf_filtered1), "\n")
+
+# --- FILTER 2: Remove variants universal across ALL samples globally ---
+# A variant appearing in every single sample in the dataset is likely a
+# systematic sequencing artefact or reference genome issue.
+
+total_samples <- uniqueN(vcf_labelled$Sample)
+cat("Total samples in dataset:", total_samples, "\n")
+
+global_counts <- vcf_labelled[,
+                              .(n_global_samples = uniqueN(Sample)),
+                              by = variant_id
+]
+
+universal_global <- global_counts[n_global_samples == total_samples, variant_id]
+cat("Variants removed as universal across ALL samples:", length(universal_global), "\n")
+
+vcf_filtered2 <- vcf_filtered1[!variant_id %in% universal_global]
+
+cat("Rows remaining after both filters:", nrow(vcf_filtered2), "\n")
+
+# --- Count filtered variants per gene per patient ---
+genes_filtered <- data.table(
+  gene  = c("E1", "E1^E4", "E2",  "E5",  "L2",  "L1",  "E6",  "E7"),
+  start = as.numeric(c(1,   1,    1892,  2986,  3373,  4775,  7125,  7604)),
+  end   = as.numeric(c(1950, 2756, 2989,  3237,  4794,  6292,  7601,  7900))
+)
+
+build_gene_counts <- function(vcf_dt, patient_label) {
+  dt <- copy(genes_filtered)
+  dt[, variant_count := sapply(seq_len(.N), function(i) {
+    uniqueN(vcf_dt[POS >= dt$start[i] & POS <= dt$end[i], variant_id])
+  })]
+  dt[, Patient := patient_label]
+  return(dt)
+}
+
+# Subset per patient then count unique filtered variants
+gf_H <- build_gene_counts(vcf_filtered2[Patient == "H"], "H")
+gf_A <- build_gene_counts(vcf_filtered2[Patient == "A"], "A")
+gf_E <- build_gene_counts(vcf_filtered2[Patient == "E"], "E")
+gf_G <- build_gene_counts(vcf_filtered2[Patient == "G"], "G")
+gf_F <- build_gene_counts(vcf_filtered2[Patient == "F"], "F")
+
+combined_filtered <- rbind(gf_H, gf_A, gf_E, gf_G, gf_F)
+
+# Order genes by total filtered variant count for a clean x-axis
+# Set gene order manually
+gene_order_filtered <- c("E1^E4", "E1", "E2", "E5", "L2", "L1", "E6", "E7")
+
+combined_filtered[, gene := factor(gene, levels = gene_order_filtered)]
+
+# --- Plot: stacked bar of filtered unique variants per gene ---
+ggplot(combined_filtered, aes(x = gene, y = variant_count, fill = Patient)) +
+  geom_bar(stat = "identity", position = "stack") +
+  labs(
+    x = "Gene",
+    y = "Number of variants",
+    title = "Non-ubiquitous variant counts per gene",
+    ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
 
 
 
+################TABLE OF FILTERED UNIQUE VARIANTS################
+
+# Extract all unique variants that pass both filters
+# with their gene annotation, patient, and relevant VCF fields
+
+# First, get one representative row per unique variant per patient
+# (taking the first occurrence across timepoints)
+vcf_filtered2_unique <- vcf_filtered2[,
+                                      .SD[1],
+                                      by = .(Patient, variant_id)
+]
+
+# Annotate each variant with its gene location
+# A variant can overlap multiple genes (e.g. E1 and E1^E4 share coordinates)
+# so we label all overlapping genes, comma-separated
+
+annotate_genes <- function(pos) {
+  hits <- genes_filtered[pos >= start & pos <= end, gene]
+  if (length(hits) == 0) return("intergenic")
+  return(paste(hits, collapse = "/"))
+}
+
+vcf_filtered2_unique[, Gene := sapply(POS, annotate_genes)]
+
+# Select and tidy the columns for the final table
+variant_table <- vcf_filtered2_unique[, .(
+  Patient,
+  Gene,
+  Position  = POS,
+  Ref       = REF,
+  Alt       = ALT,
+  Mutation  = paste0(REF, ">", ALT),
+  QUAL,
+  Sample_first_seen = Sample
+)][order(Patient, Gene, Position)]
+
+print(variant_table)
+
+# --- Save to CSV ---
+write.csv(variant_table, "filtered_unique_variants.csv", row.names = FALSE)
+
+# --- Pretty HTML table (optional, opens in viewer) ---
+if (requireNamespace("knitr", quietly = TRUE) &&
+    requireNamespace("kableExtra", quietly = TRUE)) {
+  library(knitr)
+  library(kableExtra)
+  
+  variant_table %>%
+    kable(
+      caption = "Unique variants passing both filters (clonal and artefact variants removed)",
+      align   = c("c","c","r","c","c","c","r","c")
+    ) %>%
+    kable_styling(
+      bootstrap_options = c("striped", "hover", "condensed", "responsive"),
+      full_width        = FALSE,
+      font_size         = 12
+    ) %>%
+    column_spec(1, bold = TRUE) %>%
+    column_spec(3, monospace = TRUE) %>%
+    column_spec(6, bold = TRUE, color = "firebrick") %>%
+    row_spec(0, bold = TRUE, background = "#f0f0f0") %>%
+    print()
+}
+
+
+
+
+
+################SANITY CHECK COUNTS TABLE################
+
+sanity_check <- combined_filtered[, .(
+  Patient, Gene = gene, Variant_Count = variant_count
+)][order(Patient, Gene)]
+
+# Wide format - patients as columns, genes as rows
+sanity_wide <- dcast(sanity_check, Gene ~ Patient, value.var = "Variant_Count")
+sanity_wide[, Row_Total := rowSums(.SD, na.rm = TRUE), .SDcols = patterns("^[A-Z]$")]
+
+# Add column totals row
+col_totals <- sanity_wide[, lapply(.SD, sum, na.rm = TRUE), .SDcols = -"Gene"]
+col_totals[, Gene := "TOTAL"]
+sanity_wide <- rbind(sanity_wide, col_totals, fill = TRUE)
+
+print(sanity_wide)
